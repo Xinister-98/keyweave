@@ -7,14 +7,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from .config import ConfigStore, config_path
 from .driver_setup import cached_dll
 from .models import AppConfig
 from .runtime import Runtime
 from .ui import Application
-from .ui_widgets import setup_qt
+from .ui_widgets import SheetDialog, setup_qt
 
 
 def main(argv=None) -> int:
@@ -55,6 +55,7 @@ def main(argv=None) -> int:
         dll_path = cached_dll()
     qt = QApplication.instance() or QApplication(sys.argv[:1])
     setup_qt(qt)
+    qt.setQuitOnLastWindowClosed(False)
     runtime = Runtime(config, store, dll_path)
     window = Application(runtime, config)
     window.show()
@@ -62,7 +63,7 @@ def main(argv=None) -> int:
     if load_error:
         QTimer.singleShot(
             100,
-            lambda: QMessageBox.warning(
+            lambda: SheetDialog.alert(
                 window, "配置读取失败", f"已使用默认配置，原文件已保留。\n{load_error}"
             ),
         )

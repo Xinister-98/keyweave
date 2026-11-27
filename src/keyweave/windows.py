@@ -2,7 +2,9 @@
 
 import ctypes as ct
 import os
-from pathlib import PureWindowsPath
+import subprocess
+import sys
+from pathlib import Path, PureWindowsPath
 
 UINT = ct.c_uint32
 WORD = ct.c_uint16
@@ -143,6 +145,37 @@ class WinAPI:
         )
 
         self.instance_handle = None
+        self._is_elevated: bool | None = None
+
+    def is_elevated(self) -> bool:
+        """检查当前进程是否以管理员权限运行并缓存结果。"""
+        if self._is_elevated is None:
+            self._is_elevated = bool(ct.WinDLL("shell32").IsUserAnAdmin())
+        return self._is_elevated
+
+    def is_foreground_elevated(self) -> bool:
+        """若当前自身非管理员，检测前台窗口所属进程是否以高完整性（管理员）运行。"""
+        if self.is_elevated():
+            return False
+        window = self.user32.GetForegroundWindow()
+        if not window:
+            return False
+        process_id = UINT()
+        self.user32.GetWindowThreadProcessId(window, ct.byref(process_id))
+        pid = process_id.value
+        if not pid:
+            return False
+        ct.set_last_error(0)
+        handle = self.kernel32.OpenProcess(0x0400, False, pid)
+        if handle:
+            self.kernel32.CloseHandle(handle)
+            return False
+        if ct.get_last_error() == 5:
+            limited = self.kernel32.OpenProcess(0x1000, False, pid)
+            if limited:
+                self.kernel32.CloseHandle(limited)
+                return True
+        return False
 
     def acquire_instance(self) -> None:
         """申请当前会话的命名互斥量；已有实例时关闭新句柄并报错。"""
@@ -158,6 +191,7 @@ class WinAPI:
         if self.instance_handle:
             self.kernel32.CloseHandle(self.instance_handle)
             self.instance_handle = None
+        self._is_elevated: bool | None = None
 
     def process_name(self, window) -> str:
         """查询窗口所属进程的文件名；进程不可访问时返回空字符串。"""
@@ -192,8 +226,11 @@ class WinAPI:
                     names.add(name)
             return 1
 
+        ct.set_last_error(0)
         if not self.user32.EnumWindows(visit, 0):
-            raise ct.WinError(ct.get_last_error())
+            error = ct.get_last_error()
+            if error:
+                raise ct.WinError(error)
         return sorted(names, key=str.casefold)
 
 
@@ -207,7 +244,7 @@ def scope_matches(target: str, foreground: str) -> bool:
 
 
 def configure_window_frame(window_id: int) -> None:
-    """保留系统最小化/任务栏行为，移除重复标题栏，并请求 Windows 11 圆角。"""
+    """保留系统最小化/任务栏行为，移除重复标题栏，并请求 Windows 11 圆角与细边框。"""
     user = ct.WinDLL("user32", use_last_error=True)
     declare(user, "GetParent", [HANDLE], HANDLE)
     declare(user, "GetWindowLongW", [HANDLE, ct.c_int], LONG)
@@ -215,8 +252,9 @@ def configure_window_frame(window_id: int) -> None:
     declare(user, "SetWindowPos", [HANDLE, HANDLE, ct.c_int, ct.c_int, ct.c_int, ct.c_int, UINT], ct.c_int)
     handle = user.GetParent(window_id) or window_id
     style = user.GetWindowLongW(handle, -16)
-    # WS_CAPTION、WS_THICKFRAME、WS_MAXIMIZEBOX；保留 WS_SYSMENU/WS_MINIMIZEBOX。
+    # 移除 WS_CAPTION、WS_THICKFRAME、WS_MAXIMIZEBOX；保留/启用 WS_SYSMENU、WS_MINIMIZEBOX。
     style &= ~(0x00C00000 | 0x00040000 | 0x00010000)
+    style |= 0x00020000 | 0x00080000
     ct.set_last_error(0)
     previous = user.SetWindowLongW(handle, -16, style)
     if not previous and ct.get_last_error():
@@ -228,5 +266,66 @@ def configure_window_frame(window_id: int) -> None:
         declare(dwm, "DwmSetWindowAttribute", [HANDLE, UINT, ct.c_void_p, UINT], LONG)
         preference = ct.c_int(2)  # DWMWCP_ROUND；旧系统忽略不支持的属性。
         dwm.DwmSetWindowAttribute(handle, 33, ct.byref(preference), ct.sizeof(preference))
+        border = ct.c_uint32(0x00F0E8E2)  # COLORREF for #e2e8f0 (BGR)
+        dwm.DwmSetWindowAttribute(handle, 34, ct.byref(border), ct.sizeof(border))
     except OSError:
         pass
+
+
+def relaunch_as_admin() -> bool:
+    """触发 UAC 提权以管理员身份重新启动当前程序。"""
+    if os.name != "nt":
+        return False
+    args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+    params = subprocess.list2cmdline(args)
+    result = ct.WinDLL("shell32").ShellExecuteW(
+        None, "runas", sys.executable, params, os.getcwd(), 1
+    )
+    return int(result) > 32
+
+
+_STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_STARTUP_REG_NAME = "KeyWeave"
+
+
+def _startup_command() -> str:
+    """生成当前用户登录时无黑框启动键序的命令行。"""
+    exe = Path(sys.executable).resolve()
+    if getattr(sys, "frozen", False):
+        return f'"{exe}"'
+    pythonw = exe.with_name("pythonw.exe")
+    runner = pythonw if pythonw.exists() else exe
+    run_py = Path(__file__).resolve().parents[2] / "run.py"
+    if run_py.exists():
+        return f'"{runner}" "{run_py}"'
+    return f'"{runner}" -m keyweave'
+
+
+def is_auto_start_enabled() -> bool:
+    """读取当前用户的 Windows 开机启动注册表状态。"""
+    if os.name != "nt":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, _STARTUP_REG_NAME)
+            return bool(str(value).strip())
+    except OSError:
+        return False
+
+
+def set_auto_start(enabled: bool) -> None:
+    """写入或移除当前用户的 Windows 开机启动注册表项（无需管理员权限）。"""
+    if os.name != "nt":
+        raise OSError("开机启动仅支持 Windows")
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, _STARTUP_REG_NAME, 0, winreg.REG_SZ, _startup_command())
+        else:
+            try:
+                winreg.DeleteValue(key, _STARTUP_REG_NAME)
+            except FileNotFoundError:
+                pass

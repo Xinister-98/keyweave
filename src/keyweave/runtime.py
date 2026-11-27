@@ -7,11 +7,16 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from .backends import UnavailableBackend, create_backend
+from .backends import (
+    InterceptionBackend,
+    UnavailableBackend,
+    create_backend,
+    detect_interception_keyboards,
+)
 from .config import ConfigStore
 from .controller import Controller
 from .engine import BackendError, Scheduler
-from .hooks import MODIFIER_FLAGS, InputListener, KeyEvent
+from .hooks import MODIFIER_FLAGS, InjectionTracker, InputListener, KeyEvent
 from .models import AppConfig, KeyBinding
 from .windows import WinAPI, scope_matches
 
@@ -66,7 +71,11 @@ class Runtime(threading.Thread):
         self.capture_modifier: KeyBinding | None = None
         self.backend_note = ""
         self.backend_error = ""
+        self.available_keyboards: tuple[int, ...] = ()
         self.shutdown_errors: list[str] = []
+        self.injected = InjectionTracker()
+        self.needs_admin = False
+        self._warned_admin = False
 
     def command(self, name: str, *args, **kwargs) -> None:
         """校验命令名并入队，不等待执行结果；后续执行错误通过 notifications 返回。"""
@@ -76,6 +85,7 @@ class Runtime(threading.Thread):
             "capture",
             "cancel_capture",
             "list_windows",
+            "list_devices",
         ):
             raise ValueError(f"未知命令：{name}")
         self.commands.put((name, args, kwargs))
@@ -94,7 +104,7 @@ class Runtime(threading.Thread):
             self.controller = Controller(
                 self.initial_config, Scheduler(self.backend), self.store.save
             )
-            self.listener = InputListener(self.api, self.input_events)
+            self.listener = InputListener(self.api, self.input_events, self.injected)
             self.listener.start()
             if not self.listener.ready.wait(3):
                 raise RuntimeError("键鼠监听启动超时")
@@ -166,6 +176,9 @@ class Runtime(threading.Thread):
             if name == "list_windows":
                 self.notifications.put(("windows", self.api.window_names()))
                 return
+            if name == "list_devices":
+                self._refresh_available_keyboards()
+                return
             if name == "apply_config":
                 self.controller.stop()
             candidate = self._backend_candidate(name, args, kwargs)
@@ -228,16 +241,36 @@ class Runtime(threading.Thread):
         self.controller.scheduler = Scheduler(replacement)
         old_backend.close()
         self.backend_error = ""
+        self._refresh_available_keyboards()
 
     def _open_backend(self, config: AppConfig) -> None:
         self.backend, self.backend_note = self._build_backend(config)
+        self._refresh_available_keyboards()
+
+    def _refresh_available_keyboards(self) -> None:
+        if isinstance(self.backend, InterceptionBackend):
+            self.available_keyboards = self.backend.available_keyboards
+        else:
+            self.available_keyboards = detect_interception_keyboards(self.dll_path)
 
     def _build_backend(self, config: AppConfig):
-        return create_backend(self.api, config.backend, self.dll_path, config.keyboard_device)
+        return create_backend(
+            self.api, config.backend, self.dll_path, config.keyboard_device, injected=self.injected
+        )
 
     def _update_scope(self) -> None:
         allowed = scope_matches(self.controller.config.scope_name, self.api.foreground_name())
         self.controller.set_scope_allowed(allowed)
+        blocked = allowed and self.api.is_foreground_elevated()
+        self.needs_admin = blocked
+        if blocked and not self._warned_admin:
+            self._warned_admin = True
+            self.notifications.put(
+                (
+                    "admin_required",
+                    "目标窗口以管理员运行，请点击右侧「管理员重启」以启用游戏内监听",
+                )
+            )
 
     def _drain_inputs(self) -> None:
         """每轮最多消费一百个输入；录入优先，后端故障时仍允许录入和录制。"""

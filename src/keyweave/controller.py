@@ -68,6 +68,8 @@ class Controller:
 
     def set_slot(self, index: int, binding: KeyBinding) -> None:
         self._slot_index(index)
+        if any(i != index and slot.binding == binding for i, slot in enumerate(self.config.slots)):
+            raise ValueError(f"当前分组已存在按键 {binding.label}")
         slots = list(self.config.slots)
         slots[index] = replace(slots[index], binding=binding)
         self._replace_slots(tuple(slots))
@@ -144,6 +146,8 @@ class Controller:
         )
 
     def add_slot(self, binding: KeyBinding) -> None:
+        if any(slot.binding == binding for slot in self.config.slots):
+            raise ValueError(f"当前分组已存在按键 {binding.label}")
         slots = (*self.config.slots, Slot(binding))
         sets = list(self.config.sets)
         sets[self.config.active_set] = slots
@@ -291,14 +295,14 @@ class Controller:
             return
         if not self.scope_allowed:
             if not pressed and self.physical_held:
-                to_remove = {b for b in self.physical_held if b.vk == binding.vk}
+                to_remove = {b for b in self.physical_held if binding.vk in b.keys}
                 if to_remove:
                     self.physical_held.difference_update(to_remove)
                     self._configure()
             return
         if not pressed:
             if self.config.hold_repeat and self.physical_held:
-                to_remove = {b for b in self.physical_held if b.vk == binding.vk}
+                to_remove = {b for b in self.physical_held if binding.vk in b.keys}
                 if to_remove:
                     self.physical_held.difference_update(to_remove)
                     self._configure()

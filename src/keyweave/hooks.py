@@ -4,6 +4,8 @@ import ctypes as ct
 import logging
 import queue
 import threading
+import time
+from collections import deque
 from dataclasses import dataclass
 
 from .models import KeyBinding, Modifier
@@ -34,13 +36,63 @@ class KeyEvent:
     pressed: bool = True
 
 
+class InjectionTracker:
+    """记录本程序通过驱动发出的注入按键，过滤在底层钩子中回弹的伪物理事件。"""
+
+    def __init__(self, ttl: float = 0.08):
+        self.ttl = ttl
+        self._lock = threading.Lock()
+        self._pending: dict[tuple[int, bool], deque[float]] = {}
+        self._marker_verified = False
+
+    def _prune(self, bucket: deque[float], now: float) -> None:
+        while bucket and bucket[0] < now:
+            bucket.popleft()
+
+    def mark_marker_verified(self) -> None:
+        """确认底层钩子可收到 INPUT_MARKER 后停用时间窗口兜底，避免高频率下误吞真实松键。"""
+        with self._lock:
+            self._marker_verified = True
+            self._pending.clear()
+
+    def record(self, vk: int, pressed: bool) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if self._marker_verified:
+                return
+            bucket = self._pending.setdefault((vk, pressed), deque())
+            self._prune(bucket, now)
+            bucket.append(now + self.ttl)
+
+    def unrecord(self, vk: int, pressed: bool) -> None:
+        with self._lock:
+            bucket = self._pending.get((vk, pressed))
+            if bucket:
+                bucket.pop()
+
+    def consume(self, vk: int, pressed: bool) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._marker_verified:
+                return False
+            bucket = self._pending.get((vk, pressed))
+            if not bucket:
+                return False
+            self._prune(bucket, now)
+            if not bucket:
+                return False
+            bucket.popleft()
+            return True
+
+
 class InputListener(threading.Thread):
     """独立运行 Windows 消息循环；钩子回调只入队，业务处理留给 Runtime。"""
 
-    def __init__(self, api: WinAPI, events: queue.Queue):
+    def __init__(self, api: WinAPI, events: queue.Queue, injected: InjectionTracker | None = None):
         super().__init__(name="input-hooks", daemon=False)
         self.api = api
         self.events = events
+        self.injected = injected
         self.ready = threading.Event()
         self.startup_error: Exception | None = None
         self.thread_id = 0
@@ -99,8 +151,17 @@ class InputListener(threading.Thread):
         try:
             if code == 0:
                 event = ct.cast(address, ct.POINTER(KeyboardHookData)).contents
-                if event.dwExtraInfo != INPUT_MARKER and not event.flags & 0x10:
-                    self._keyboard_event(event.vkCode, message)
+                if event.dwExtraInfo == INPUT_MARKER or (event.flags & 0x10):
+                    if event.dwExtraInfo == INPUT_MARKER and not (event.flags & 0x10) and self.injected:
+                        self.injected.mark_marker_verified()
+                    return self.api.user32.CallNextHookEx(None, code, message, address)
+                is_down = message in (0x100, 0x104)
+                is_up = message in (0x101, 0x105)
+                if is_down or is_up:
+                    vk = NORMALIZED_KEYS.get(event.vkCode, event.vkCode)
+                    if self.injected and self.injected.consume(vk, is_down):
+                        return self.api.user32.CallNextHookEx(None, code, message, address)
+                self._keyboard_event(event.vkCode, message)
         except Exception:
             LOGGER.exception("处理键盘钩子失败")
         return self.api.user32.CallNextHookEx(None, code, message, address)
@@ -122,12 +183,16 @@ class InputListener(threading.Thread):
         try:
             if code == 0 and message in (0x207, 0x208, 0x20B, 0x20C):
                 event = ct.cast(address, ct.POINTER(MouseHookData)).contents
-                if event.dwExtraInfo != INPUT_MARKER and not event.flags & 1:
-                    vk = 4 if message in (0x207, 0x208) else 4 + (event.mouseData >> 16)
-                    if vk in (4, 5, 6):
-                        self.events.put(
-                            KeyEvent(KeyBinding(vk, self._modifiers()), message in (0x207, 0x20B))
-                        )
+                if event.dwExtraInfo == INPUT_MARKER or (event.flags & 1):
+                    if event.dwExtraInfo == INPUT_MARKER and not (event.flags & 1) and self.injected:
+                        self.injected.mark_marker_verified()
+                    return self.api.user32.CallNextHookEx(None, code, message, address)
+                vk = 4 if message in (0x207, 0x208) else 4 + (event.mouseData >> 16)
+                if vk in (4, 5, 6):
+                    pressed = message in (0x207, 0x20B)
+                    if self.injected and self.injected.consume(vk, pressed):
+                        return self.api.user32.CallNextHookEx(None, code, message, address)
+                    self.events.put(KeyEvent(KeyBinding(vk, self._modifiers()), pressed))
         except Exception:
             LOGGER.exception("处理鼠标钩子失败")
         return self.api.user32.CallNextHookEx(None, code, message, address)
