@@ -18,13 +18,18 @@ MODIFIER_KEYS = (
     (Modifier.ALT, 18),
     (Modifier.WIN, 91),
 )
-MOUSE_KEYS = frozenset((4, 5, 6))
+WHEEL_UP_VK = 10
+WHEEL_DOWN_VK = 11
+WHEEL_KEYS = frozenset((WHEEL_UP_VK, WHEEL_DOWN_VK))
+MOUSE_KEYS = frozenset((4, 5, 6, WHEEL_UP_VK, WHEEL_DOWN_VK))
 KEY_NAMES = {
     4: "鼠标中键",
     5: "鼠标侧键1",
     6: "鼠标侧键2",
     8: "退格",
     9: "Tab",
+    WHEEL_UP_VK: "滚轮上",
+    WHEEL_DOWN_VK: "滚轮下",
     13: "回车",
     16: "Shift",
     17: "Ctrl",
@@ -146,6 +151,7 @@ class AppConfig:
     quick_switch: bool = True
     hold_repeat: bool = False
     scope_name: str = ""
+    scope_title: str = ""
     cycle_steps: tuple[CycleStep, ...] = ()
     hotkeys: Hotkeys = field(default_factory=Hotkeys)
     backend: str = "auto"
@@ -209,6 +215,8 @@ class AppConfig:
                 raise ValueError("快捷键键位格式错误")
         if not isinstance(self.scope_name, str):
             raise ValueError("响应程序必须为文件名字符串")
+        if not isinstance(self.scope_title, str):
+            raise ValueError("响应窗口标题必须为字符串")
         if any(not isinstance(step, CycleStep) for step in self.cycle_steps):
             raise ValueError("循环步骤格式错误")
         for step in self.cycle_steps:
