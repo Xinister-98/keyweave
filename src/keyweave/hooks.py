@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from .models import KeyBinding, Modifier
+from .models import WHEEL_DOWN_VK, WHEEL_UP_VK, KeyBinding, Modifier
 from .windows import (
     HOOKPROC,
     INPUT_MARKER,
@@ -181,11 +181,19 @@ class InputListener(threading.Thread):
 
     def _mouse(self, code: int, message: int, address: int) -> int:
         try:
-            if code == 0 and message in (0x207, 0x208, 0x20B, 0x20C):
+            if code == 0 and message in (0x207, 0x208, 0x20A, 0x20B, 0x20C):
                 event = ct.cast(address, ct.POINTER(MouseHookData)).contents
                 if event.dwExtraInfo == INPUT_MARKER or (event.flags & 1):
                     if event.dwExtraInfo == INPUT_MARKER and not (event.flags & 1) and self.injected:
                         self.injected.mark_marker_verified()
+                    return self.api.user32.CallNextHookEx(None, code, message, address)
+                if message == 0x20A:
+                    delta = ct.c_int16(event.mouseData >> 16).value
+                    if delta:
+                        vk = WHEEL_UP_VK if delta > 0 else WHEEL_DOWN_VK
+                        if self.injected and self.injected.consume(vk, True):
+                            return self.api.user32.CallNextHookEx(None, code, message, address)
+                        self.events.put(KeyEvent(KeyBinding(vk, self._modifiers()), True))
                     return self.api.user32.CallNextHookEx(None, code, message, address)
                 vk = 4 if message in (0x207, 0x208) else 4 + (event.mouseData >> 16)
                 if vk in (4, 5, 6):
