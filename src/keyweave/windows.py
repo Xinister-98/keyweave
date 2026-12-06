@@ -19,10 +19,34 @@ CALLBACK = getattr(ct, "WINFUNCTYPE", ct.CFUNCTYPE)
 HOOKPROC = CALLBACK(LRESULT, ct.c_int, ULONG_PTR, ct.c_ssize_t)
 ENUMPROC = CALLBACK(ct.c_int32, HANDLE, ct.c_ssize_t)
 INPUT_MARKER = 0x4B575631  # 只用于辨认本程序的事件，防止热键递归。
+WM_IME_CONTROL = 0x0283
+IMC_GETCONVERSIONMODE = 0x0001
+IMC_GETOPENSTATUS = 0x0005
+IME_CMODE_NATIVE = 0x0001
+SMTO_IME_FLAGS = 0x0003  # SMTO_BLOCK | SMTO_ABORTIFHUNG
+LANG_CHINESE = 0x04
 
 
 class Point(ct.Structure):
     _fields_ = [("x", LONG), ("y", LONG)]
+
+
+class Rect(ct.Structure):
+    _fields_ = [("left", LONG), ("top", LONG), ("right", LONG), ("bottom", LONG)]
+
+
+class GuiThreadInfo(ct.Structure):
+    _fields_ = [
+        ("cbSize", UINT),
+        ("flags", UINT),
+        ("hwndActive", HANDLE),
+        ("hwndFocus", HANDLE),
+        ("hwndCapture", HANDLE),
+        ("hwndMenuOwner", HANDLE),
+        ("hwndMoveSize", HANDLE),
+        ("hwndCaret", HANDLE),
+        ("rcCaret", Rect),
+    ]
 
 
 class MouseInput(ct.Structure):
@@ -119,8 +143,10 @@ class WinAPI:
             raise OSError("按键输入仅支持 Windows")
         self.user32 = ct.WinDLL("user32", use_last_error=True)
         self.kernel32 = ct.WinDLL("kernel32", use_last_error=True)
+        self.imm32 = ct.WinDLL("imm32", use_last_error=True)
         user = self.user32
         kernel = self.kernel32
+        declare(self.imm32, "ImmGetDefaultIMEWnd", [HANDLE], HANDLE)
         declare(user, "SendInput", [UINT, ct.POINTER(Input), ct.c_int], UINT)
         declare(user, "MapVirtualKeyW", [UINT, UINT], UINT)
         declare(user, "GetForegroundWindow", [], HANDLE)
@@ -148,6 +174,14 @@ class WinAPI:
             "PostThreadMessageW",
             [UINT, UINT, ULONG_PTR, ct.c_ssize_t],
             ct.c_int32,
+        )
+        declare(user, "GetKeyboardLayout", [UINT], HANDLE)
+        declare(user, "GetGUIThreadInfo", [UINT, ct.POINTER(GuiThreadInfo)], ct.c_int32)
+        declare(
+            user,
+            "SendMessageTimeoutW",
+            [HANDLE, UINT, ULONG_PTR, ct.c_ssize_t, UINT, UINT, ct.POINTER(ULONG_PTR)],
+            LRESULT,
         )
         declare(kernel, "GetCurrentThreadId", [], UINT)
         declare(kernel, "GetModuleHandleW", [ct.c_wchar_p], HANDLE)
@@ -265,6 +299,55 @@ class WinAPI:
 
     def is_window_alive(self, hwnd: int) -> bool:
         return bool(hwnd and self.user32.IsWindow(hwnd))
+
+    def is_chinese_ime_active(self, hwnd: int | None = None) -> bool | None:
+        """检测指定（或当前前台）窗口是否处于中文输入法中文输入态；超时返回 None。"""
+        target_root = hwnd if hwnd is not None else self.user32.GetForegroundWindow()
+        if not target_root:
+            return False
+        tid = self.user32.GetWindowThreadProcessId(target_root, None)
+        if not tid:
+            return False
+        hkl = self.user32.GetKeyboardLayout(tid)
+        if not hkl or (int(hkl) & 0x03FF) != LANG_CHINESE:
+            return False
+        gui = GuiThreadInfo()
+        gui.cbSize = ct.sizeof(GuiThreadInfo)
+        focus_hwnd = (
+            gui.hwndFocus
+            if (self.user32.GetGUIThreadInfo(tid, ct.byref(gui)) and gui.hwndFocus)
+            else target_root
+        )
+        ime_hwnd = self.imm32.ImmGetDefaultIMEWnd(focus_hwnd)
+        if not ime_hwnd and focus_hwnd != target_root:
+            ime_hwnd = self.imm32.ImmGetDefaultIMEWnd(target_root)
+        if not ime_hwnd:
+            return False
+        open_status = ULONG_PTR()
+        if not self.user32.SendMessageTimeoutW(
+            ime_hwnd,
+            WM_IME_CONTROL,
+            IMC_GETOPENSTATUS,
+            0,
+            SMTO_IME_FLAGS,
+            15,
+            ct.byref(open_status),
+        ):
+            return None
+        if not open_status.value:
+            return False
+        conv_mode = ULONG_PTR()
+        if not self.user32.SendMessageTimeoutW(
+            ime_hwnd,
+            WM_IME_CONTROL,
+            IMC_GETCONVERSIONMODE,
+            0,
+            SMTO_IME_FLAGS,
+            15,
+            ct.byref(conv_mode),
+        ):
+            return True
+        return bool(conv_mode.value & IME_CMODE_NATIVE)
 
     def list_windows(self) -> list[WindowInfo]:
         """枚举有标题的可见顶层窗口（排除键序自身与系统桌面壳），支持区分多开。"""

@@ -1,10 +1,10 @@
 # 键序 · KeyWeave
 
-键序是一款 Windows 按键连发工具。你可以按分组管理键位，连发键盘按键、组合键和鼠标滚轮，或者将连发和快捷键限制在某个程序或指定窗口内。当前版本为 **0.6.1**。
+键序是一款 Windows 按键连发工具。你可以按分组管理键位，连发键盘按键、组合键和鼠标滚轮，或者将连发和快捷键限制在某个程序或指定窗口内。当前版本为 **0.6.3**。
 
 ## 快速开始
 
-在 Windows x64 上可以直接运行打包生成的 `KeyWeave-v0.6.1.exe`。EXE 已包含 Python 和 PySide6 运行库，启动时会请求管理员权限。打包方法见下文的 [构建 Windows EXE](#构建-windows-exe)。
+在 Windows x64 上可以直接运行打包生成的 `KeyWeave-v0.6.3.exe`。EXE 已包含 Python 和 PySide6 运行库，启动时会请求管理员权限。打包方法见下文的 [构建 Windows EXE](#构建-windows-exe)。
 
 从源码运行需要 Windows x64 和 Python 3.11 或更新版本。在项目根目录打开 PowerShell 运行：
 
@@ -34,7 +34,7 @@ python -m venv .venv
 
 连发间隔可设为 5–2000 毫秒，按住时长可设为 1–500 毫秒。在“高级设置”中启用“依次轮换发送”，可在当前组的启用键位之间轮换，每键间隔 50 毫秒。普通连发的按住时长须小于或等于发送间隔，轮换时须小于或等于 50 毫秒。“持续按住”和“依次轮换发送”不能同时启用。
 
-“按键直接切换”允许物理按下已绑定的键时选中对应键位，支持跨分组切换。“按任意键开始”会在启动后等待，直到收到一个非快捷键的物理按键。
+“按键直接切换”允许物理按下已绑定的键时选中对应键位，支持跨分组切换。“按任意键开始”会在启动后等待，直到收到一个非快捷键的物理按键。“中文输入法暂停”默认开启，检测到前台处于 Windows 中文输入法输入态时自动暂停连发，切回英文后自动恢复。
 
 ### 绑定响应程序
 
@@ -102,7 +102,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe tools\build_exe.py
 ```
 
-打包脚本从 `src/keyweave/__init__.py` 读取版本号，将其写入文件名和 Windows 文件属性。0.6.1 的输出为 `artifacts\KeyWeave-v0.6.1.exe` 和 `artifacts\KeyWeave-v0.6.1.exe.sha256`。
+打包脚本从 `src/keyweave/__init__.py` 读取版本号，将其写入文件名和 Windows 文件属性。0.6.3 的输出为 `artifacts\KeyWeave-v0.6.3.exe` 和 `artifacts\KeyWeave-v0.6.3.exe.sha256`。
 
 如果打包前有 `artifacts\Interception-v1.0.1.zip`，脚本会将它嵌入 EXE，供通过校验后离线安装。若 `assets\interception.dll` 存在，也会一同打包。
 

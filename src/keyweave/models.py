@@ -159,6 +159,7 @@ class AppConfig:
     volume: int = 25
     mini_alpha: float = 1.0
     close_to_tray: bool = True
+    pause_on_chinese_ime: bool = True
 
     @property
     def slots(self) -> tuple[Slot, ...]:
@@ -180,7 +181,15 @@ class AppConfig:
         ):
             if type(getattr(self, name)) is not int:
                 raise ValueError(f"{name} 必须为整数")
-        for name in ("hold_mode", "sync_mode", "wait_start", "quick_switch", "hold_repeat", "close_to_tray"):
+        for name in (
+            "hold_mode",
+            "sync_mode",
+            "wait_start",
+            "quick_switch",
+            "hold_repeat",
+            "close_to_tray",
+            "pause_on_chinese_ime",
+        ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} 必须为布尔值")
         if not isinstance(self.sets, tuple) or not self.sets:

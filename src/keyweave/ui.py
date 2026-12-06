@@ -5,10 +5,11 @@ import queue
 import re
 import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -62,6 +63,7 @@ from .windows import (
     is_process_elevated,
     relaunch_as_admin,
     set_auto_start,
+    window_scope_matches,
 )
 
 HOTKEY_LABELS = {
@@ -88,6 +90,11 @@ BEHAVIOR_MODES = (
     ("sync_mode", "依次轮换发送", "当前组的启用按键按 50ms 间隔轮流触发；持续按住模式下不可用。"),
     ("wait_start", "按任意键开始", "启动后先等待，收到首个非热键的物理按键后开始发送。"),
     ("close_to_tray", "关闭最小化到托盘", "点击主窗口红点关闭时隐藏到系统托盘，从托盘右键菜单可彻底退出。"),
+    (
+        "pause_on_chinese_ime",
+        "中文输入法暂停",
+        "检测到前台开启 Windows 中文输入法时自动暂停连发，切回英文后自动恢复。",
+    ),
 )
 MODE_OPTIONS = [
     ("auto", "自动连发"),
@@ -460,7 +467,7 @@ class MiniWindow(QWidget):
                 self.grid.setColumnStretch(column, 1)
 
         held = set(snapshot.held_keys)
-        active = snapshot.running and snapshot.scope_allowed
+        active = snapshot.running and snapshot.scope_allowed and not snapshot.ime_paused
         for index, slot in enumerate(config.slots):
             btn = self.cards[index]
             selected = index == config.selected_slot
@@ -476,7 +483,10 @@ class MiniWindow(QWidget):
 
         dot_color = (
             "#f59e0b"
-            if snapshot.armed or (snapshot.running and not snapshot.scope_allowed) or (snapshot.running and config.hold_repeat and not snapshot.held_keys)
+            if snapshot.armed
+            or (snapshot.running and not snapshot.scope_allowed)
+            or (snapshot.running and snapshot.ime_paused)
+            or (snapshot.running and config.hold_repeat and not snapshot.held_keys)
             else "#10b981"
         )
         self.dot.set_color(dot_color)
@@ -545,6 +555,7 @@ class Application(QWidget):
         self._rendered_scope_key: tuple[str, str, int] | None = None
         self._rendered_scope_text = "所有程序"
         self._rendered_scope_status: tuple[bool, int, bool] | None = None
+        self._last_auto_refresh: float = 0.0
         self.tray = None
         self.tray_menu = None
         self._tray_dot = None
@@ -586,6 +597,12 @@ class Application(QWidget):
                 configure_window_frame(int(self.winId()))
             except OSError:
                 pass
+        self._refresh_windows(manual=False, force=True)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self._refresh_windows(manual=False)
 
     def _build(self):
         """一次性建立顶栏、驱动条、Tab 栏、两页等高内容区与底部主控制栏。"""
@@ -827,7 +844,7 @@ class Application(QWidget):
         self.scope_box.setEditable(True)
         self.scope_box.addItem("所有程序（全局生效）", ("all", 0, "", ""))
         self.scope_box.setFixedSize(232, 30)
-        self.scope_box.popupAboutToShow.connect(lambda: self._refresh_windows(manual=False))
+        self.scope_box.popupAboutToShow.connect(lambda: self._refresh_windows(manual=False, force=True))
         self.scope_box.activated.connect(self._on_scope_selected)
         self.scope_box.lineEdit().editingFinished.connect(self._on_scope_text_edited)
         scope_row.addWidget(self.scope_box)
@@ -910,7 +927,7 @@ class Application(QWidget):
         self.autostart_switch.setChecked(is_auto_start_enabled())
         self.autostart_switch.clicked.connect(self._toggle_autostart)
         a_row.addWidget(self.autostart_switch)
-        flags_grid.addWidget(auto_cell, 2, 0)
+        flags_grid.addWidget(auto_cell, len(BEHAVIOR_MODES) // 2, len(BEHAVIOR_MODES) % 2)
         behavior_sec.addLayout(flags_grid)
         layout.addLayout(behavior_sec)
 
@@ -1229,7 +1246,30 @@ class Application(QWidget):
                 return
         self._commit_scope(raw, "", 0, announce=True)
 
-    def _refresh_windows(self, manual: bool = False):
+    def _refresh_windows(self, manual: bool = False, *, force: bool = False):
+        now = time.monotonic()
+        if not manual and not force and now - self._last_auto_refresh < 0.4:
+            return
+        self._last_auto_refresh = now
+        if hasattr(self.runtime, "list_windows_now"):
+            try:
+                windows = self.runtime.list_windows_now()
+            except OSError as error:
+                if manual:
+                    self._show_notice(f"刷新窗口列表失败：{error}", "error")
+                return
+            self._populate_scope_box(windows)
+            if self.config.scope_name and int(getattr(self.runtime, "scope_hwnd", 0)) == 0:
+                alive = any(
+                    window_scope_matches(self.config.scope_name, self.config.scope_title, 0, w)
+                    for w in self._window_items
+                )
+                if hasattr(self.runtime, "scope_target_alive"):
+                    self.runtime.scope_target_alive = alive
+                self.force_refresh = True
+            if manual:
+                self._show_notice(f"已刷新，检测到 {len(self._window_items)} 个窗口", "info")
+            return
         self._manual_refresh_pending = bool(manual)
         self._command("list_windows")
 
@@ -1587,7 +1627,12 @@ class Application(QWidget):
         capturing = self.pending_capture is not None
         for index, slot in enumerate(slots):
             selected = index == self.config.selected_slot
-            active = snapshot.running and snapshot.scope_allowed and not unavailable
+            active = (
+                snapshot.running
+                and snapshot.scope_allowed
+                and not snapshot.ime_paused
+                and not unavailable
+            )
             sending = active and (slot.binding in held if self.config.hold_repeat else selected)
             suffix = (
                 "已禁用"
@@ -1767,6 +1812,12 @@ class Application(QWidget):
             pill_text, pill_tone, pill_tip = "等待按键", "warning", "等待物理按键触发连发"
         elif snapshot.running and not snapshot.scope_allowed:
             pill_text, pill_tone, pill_tip = "已暂停", "warning", "不在目标响应窗口，已暂停发送"
+        elif snapshot.running and snapshot.ime_paused:
+            pill_text, pill_tone, pill_tip = (
+                "中文暂停",
+                "warning",
+                "检测到 Windows 中文输入法开启，已暂停发送；切回英文后自动恢复",
+            )
         elif snapshot.running and self.config.hold_repeat and not snapshot.held_keys:
             pill_text, pill_tone, pill_tip = "按住就绪", "warning", "按住已配置按键即可连发"
         elif snapshot.running:

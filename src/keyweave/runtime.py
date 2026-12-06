@@ -83,6 +83,8 @@ class Runtime(threading.Thread):
         self._pick_until: float | None = None
         self._pick_wait_release: bool = False
         self._last_alive_check: float = 0.0
+        self._last_ime_check: float = 0.0
+        self._ime_active: bool = False
 
     def command(self, name: str, *args, **kwargs) -> None:
         """校验命令名并入队，不等待执行结果；后续执行错误通过 notifications 返回。"""
@@ -99,6 +101,11 @@ class Runtime(threading.Thread):
         ):
             raise ValueError(f"未知命令：{name}")
         self.commands.put((name, args, kwargs))
+
+    def list_windows_now(self) -> tuple[WindowInfo, ...]:
+        """供界面在打开窗口或展开下拉框前同步枚举实时窗口，避免先展示旧缓存。"""
+        api = self.api or WinAPI()
+        return tuple(api.list_windows())
 
     def run(self) -> None:
         """建立单实例、后端和监听线程；退出或启动失败时统一清理资源。"""
@@ -354,6 +361,7 @@ class Runtime(threading.Thread):
             allowed = True
             self.scope_target_alive = True
         self.controller.set_scope_allowed(allowed)
+        self._sync_ime(fg)
         blocked = allowed and self.api.is_foreground_elevated()
         self.needs_admin = blocked
         if blocked and not self._warned_admin:
@@ -364,6 +372,22 @@ class Runtime(threading.Thread):
                     "目标窗口以管理员运行，请点击右侧「管理员重启」以启用游戏内监听",
                 )
             )
+
+    def _sync_ime(self, fg: WindowInfo | None = None, *, force: bool = False) -> None:
+        """同步前台窗口的 Windows 中文输入法状态，仅在允许发送且开启选项时检测。"""
+        if not self.controller.config.pause_on_chinese_ime or not self.controller.scope_allowed:
+            self._ime_active = False
+            self.controller.set_ime_paused(False)
+            return
+        now = time.monotonic()
+        if not force and now - self._last_ime_check < 0.05:
+            return
+        self._last_ime_check = now
+        hwnd = fg.hwnd if fg is not None else None
+        result = self.api.is_chinese_ime_active(hwnd)
+        if result is not None:
+            self._ime_active = result
+        self.controller.set_ime_paused(self._ime_active)
 
     def _drain_inputs(self) -> None:
         """每轮最多消费一百个输入；录入优先，后端故障时仍允许录入和录制。"""
@@ -384,6 +408,14 @@ class Runtime(threading.Thread):
                 continue
             if self.backend_error and not self.controller.recording:
                 continue
+            if (
+                event.pressed
+                and self.controller.config.pause_on_chinese_ime
+                and self.controller.scope_allowed
+                and not self.controller.recording
+                and time.monotonic() - self._last_ime_check >= 0.015
+            ):
+                self._sync_ime(force=True)
             try:
                 self.controller.handle_input(event.binding, pressed=event.pressed)
             except ValueError as error:

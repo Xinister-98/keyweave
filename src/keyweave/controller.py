@@ -21,6 +21,7 @@ class Snapshot:
     recording: bool
     recorded_steps: tuple[CycleStep, ...]
     held_keys: tuple[KeyBinding, ...] = ()
+    ime_paused: bool = False
 
 
 class Controller:
@@ -41,6 +42,7 @@ class Controller:
         self.running = False
         self.armed = False
         self.scope_allowed = False
+        self.ime_paused = False
         self.auxiliary_until: float | None = None
         self.cycle_position = -1
         self.recorded_steps: list[CycleStep] = []
@@ -61,6 +63,8 @@ class Controller:
             self.auxiliary_until = None
         if not any(slot.enabled for slot in config.slots):
             self.running = self.armed = False
+        if not config.pause_on_chinese_ime and self.ime_paused:
+            self.ime_paused = False
         self._configure()
 
     def set_options(self, **values) -> None:
@@ -287,6 +291,15 @@ class Controller:
             self.scope_allowed = allowed
             self._configure()
 
+    def set_ime_paused(self, paused: bool) -> None:
+        """根据中文输入法开关状态暂停或恢复发送，进入中文输入态时清空按住状态。"""
+        effective = bool(paused) and self.config.pause_on_chinese_ime
+        if effective and self.physical_held:
+            self.physical_held.clear()
+        if effective != self.ime_paused:
+            self.ime_paused = effective
+            self._configure()
+
     def handle_input(self, binding: KeyBinding, pressed: bool = True) -> None:
         """依次处理录制、窗口范围、松键、快捷键和选键，避免一次输入触发多个动作。"""
         if self.recording:
@@ -311,6 +324,8 @@ class Controller:
             if binding == hotkey:
                 getattr(self, action)()
                 return
+        if self.ime_paused:
+            return
         if self.armed:
             self.armed, self.running = False, True
             self._configure()
@@ -374,7 +389,8 @@ class Controller:
         config = self.config
         main = ()
         initial_delay = 0.0
-        if self.running and self.scope_allowed:
+        active_allowed = self.scope_allowed and not self.ime_paused
+        if self.running and active_allowed:
             if config.hold_repeat:
                 held_active = tuple(
                     slot.binding
@@ -395,7 +411,7 @@ class Controller:
                 main = tuple(slot.binding for slot in config.slots if slot.enabled)
                 if not config.sync_mode:
                     main = (config.slots[config.selected_slot].binding,)
-        extra = config.hotkeys.auxiliary if self.auxiliary_until and self.scope_allowed else None
+        extra = config.hotkeys.auxiliary if self.auxiliary_until and active_allowed else None
         plan = InputPlan(
             main,
             0.05 if config.sync_mode else config.interval_ms / 1000,
@@ -427,6 +443,8 @@ class Controller:
         elif self.running:
             if not self.scope_allowed:
                 status = "已暂停：不在目标窗口"
+            elif self.ime_paused:
+                status = "已暂停：中文输入法"
             elif self.config.hold_repeat:
                 held = [
                     slot.binding.label
@@ -450,4 +468,5 @@ class Controller:
             self.recording,
             tuple(self.recorded_steps),
             tuple(self.physical_held),
+            self.ime_paused,
         )
