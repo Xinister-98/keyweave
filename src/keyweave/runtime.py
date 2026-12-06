@@ -1,6 +1,7 @@
 """输入运行线程：串行执行界面命令、消费物理输入并发布状态快照。"""
 
 import logging
+import os
 import queue
 import threading
 import time
@@ -18,7 +19,7 @@ from .controller import Controller
 from .engine import BackendError, Scheduler
 from .hooks import MODIFIER_FLAGS, InjectionTracker, InputListener, KeyEvent
 from .models import AppConfig, KeyBinding
-from .windows import WinAPI, scope_matches
+from .windows import WinAPI, WindowInfo, window_scope_matches
 
 LOGGER = logging.getLogger(__name__)
 COMMANDS = frozenset(
@@ -76,6 +77,12 @@ class Runtime(threading.Thread):
         self.injected = InjectionTracker()
         self.needs_admin = False
         self._warned_admin = False
+        self.scope_hwnd: int = 0
+        self.scope_target_alive: bool = True
+        self.picking_window: bool = False
+        self._pick_until: float | None = None
+        self._pick_wait_release: bool = False
+        self._last_alive_check: float = 0.0
 
     def command(self, name: str, *args, **kwargs) -> None:
         """校验命令名并入队，不等待执行结果；后续执行错误通过 notifications 返回。"""
@@ -86,6 +93,9 @@ class Runtime(threading.Thread):
             "cancel_capture",
             "list_windows",
             "list_devices",
+            "set_scope",
+            "pick_window",
+            "cancel_pick_window",
         ):
             raise ValueError(f"未知命令：{name}")
         self.commands.put((name, args, kwargs))
@@ -94,7 +104,6 @@ class Runtime(threading.Thread):
         """建立单实例、后端和监听线程；退出或启动失败时统一清理资源。"""
         try:
             self.api = WinAPI()
-            self.api.acquire_instance()
             try:
                 self._open_backend(self.initial_config)
             except (OSError, AttributeError) as error:
@@ -125,6 +134,7 @@ class Runtime(threading.Thread):
         """交替处理输入、调度和界面命令，等待时长由调度截止时间决定。"""
         while not self.stopping.is_set():
             try:
+                self._update_pick_window()
                 self._update_scope()
             except BackendError as error:
                 self._handle_failure(error)
@@ -152,6 +162,9 @@ class Runtime(threading.Thread):
             if self.backend_error and name in {"toggle_running", "toggle_auxiliary"}:
                 raise ValueError("输入后端异常，请重新应用发送方式后再启动。")
             if name == "reset":
+                self.scope_hwnd = 0
+                self.picking_window = False
+                self._pick_until = None
                 self._reset()
                 return
             if self.capture_until is not None and name in {
@@ -166,6 +179,8 @@ class Runtime(threading.Thread):
                 raise ValueError("请先完成按键录入，或按 Esc 取消后再修改分组")
             if name == "capture":
                 self.controller.stop()
+                self.picking_window = False
+                self._pick_until = None
                 self.capture_until = time.monotonic() + 12
                 self.capture_modifier = None
                 return
@@ -174,13 +189,37 @@ class Runtime(threading.Thread):
                 self.capture_modifier = None
                 return
             if name == "list_windows":
-                self.notifications.put(("windows", self.api.window_names()))
+                self.notifications.put(("windows", tuple(self.api.list_windows())))
+                return
+            if name == "set_scope":
+                scope_name = args[0] if len(args) > 0 else ""
+                scope_title = args[1] if len(args) > 1 else ""
+                scope_hwnd = int(args[2]) if len(args) > 2 else 0
+                self.scope_hwnd = scope_hwnd
+                self._last_alive_check = 0.0
+                self.controller.set_options(scope_name=scope_name, scope_title=scope_title)
+                return
+            if name == "pick_window":
+                self.controller.stop()
+                self.capture_until = None
+                self.capture_modifier = None
+                self.picking_window = True
+                self._pick_until = time.monotonic() + 15.0
+                self._pick_wait_release = bool(self.api.user32.GetAsyncKeyState(0x01) & 0x8000)
+                return
+            if name == "cancel_pick_window":
+                self.picking_window = False
+                self._pick_until = None
+                self.notifications.put(("pick_cancelled", ""))
                 return
             if name == "list_devices":
                 self._refresh_available_keyboards()
                 return
             if name == "apply_config":
                 self.controller.stop()
+                self.scope_hwnd = 0
+                self.picking_window = False
+                self._pick_until = None
             candidate = self._backend_candidate(name, args, kwargs)
             if candidate is not None:
                 self._change_backend(candidate)
@@ -258,8 +297,62 @@ class Runtime(threading.Thread):
             self.api, config.backend, self.dll_path, config.keyboard_device, injected=self.injected
         )
 
+    def _update_pick_window(self) -> None:
+        if not self.picking_window:
+            return
+        now = time.monotonic()
+        if self._pick_until is not None and now >= self._pick_until:
+            self.picking_window = False
+            self._pick_until = None
+            self.notifications.put(("pick_cancelled", "点选窗口已超时"))
+            return
+        if self.api.user32.GetAsyncKeyState(0x1B) & 0x8000:
+            self.picking_window = False
+            self._pick_until = None
+            self.notifications.put(("pick_cancelled", "已取消点选窗口"))
+            return
+        left_down = bool(self.api.user32.GetAsyncKeyState(0x01) & 0x8000)
+        if self._pick_wait_release:
+            if not left_down:
+                self._pick_wait_release = False
+            return
+        if not left_down:
+            return
+        info = self.api.window_at_cursor() or self.api.foreground_window()
+        if info is None or info.pid == os.getpid():
+            self._pick_wait_release = True
+            return
+        self.picking_window = False
+        self._pick_until = None
+        self.scope_hwnd = info.hwnd
+        self.scope_target_alive = True
+        self._last_alive_check = now
+        self.controller.set_options(scope_name=info.process_name, scope_title=info.title)
+        self.notifications.put(("windows", tuple(self.api.list_windows())))
+        self.notifications.put(("window_picked", info))
+
     def _update_scope(self) -> None:
-        allowed = scope_matches(self.controller.config.scope_name, self.api.foreground_name())
+        cfg = self.controller.config
+        fg = self.api.foreground_window()
+        if self.scope_hwnd:
+            alive = self.api.is_window_alive(self.scope_hwnd)
+            self.scope_target_alive = alive
+            allowed = alive and window_scope_matches(cfg.scope_name, cfg.scope_title, self.scope_hwnd, fg)
+        elif cfg.scope_name:
+            allowed = window_scope_matches(cfg.scope_name, cfg.scope_title, 0, fg)
+            if allowed:
+                self.scope_target_alive = True
+            else:
+                now = time.monotonic()
+                if now - self._last_alive_check >= 0.8:
+                    self._last_alive_check = now
+                    self.scope_target_alive = any(
+                        window_scope_matches(cfg.scope_name, cfg.scope_title, 0, w)
+                        for w in self.api.list_windows()
+                    )
+        else:
+            allowed = True
+            self.scope_target_alive = True
         self.controller.set_scope_allowed(allowed)
         blocked = allowed and self.api.is_foreground_elevated()
         self.needs_admin = blocked
