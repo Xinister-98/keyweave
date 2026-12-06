@@ -1,5 +1,6 @@
 """Qt 共用样式和自定义组件：Apple 风格无边框顶栏、分段胶囊、滑动开关、滑块与按键槽位。"""
 
+from . import __version__
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
@@ -814,6 +815,12 @@ def make_icon(kind: str, color: str = "#64748b", size: int = 14) -> QIcon:
         painter.setBrush(QColor(color))
         for cx in (3.2, 7.0, 10.8):
             painter.drawEllipse(QPointF(cx, 7.0), 1.1, 1.1)
+    elif kind == "crosshair":
+        painter.drawEllipse(QPointF(7.0, 7.0), 4.0, 4.0)
+        painter.drawLine(QPointF(7.0, 1.5), QPointF(7.0, 3.6))
+        painter.drawLine(QPointF(7.0, 10.4), QPointF(7.0, 12.5))
+        painter.drawLine(QPointF(1.5, 7.0), QPointF(3.6, 7.0))
+        painter.drawLine(QPointF(10.4, 7.0), QPointF(12.5, 7.0))
     painter.end()
     return QIcon(px)
 
@@ -1119,6 +1126,11 @@ class TitleBar(QFrame):
         brand.setObjectName("brand")
         layout.addWidget(brand)
 
+        version_lbl = label(f"v{__version__}", muted=True, mono=True)
+        version_lbl.setObjectName("version_tag")
+        version_lbl.setStyleSheet("font-size: 11px; color: #94a3b8; margin-top: 2px;")
+        layout.addWidget(version_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.status_pill = StatusPill("就绪", self)
         layout.addWidget(self.status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1361,13 +1373,21 @@ class InlineNumberField(QFrame):
 
 
 class ComboBox(QComboBox):
-    """白底扁平下拉框，带自定义简洁尖角箭头，并拦截滚轮事件。"""
+    """白底扁平下拉框，带自定义简洁尖角箭头，支持展开前通知并拦截滚轮事件。"""
+
+    popupAboutToShow = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumContentsLength(6)
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def showPopup(self):
+        self.popupAboutToShow.emit()
+        if self.count() > 0:
+            self.view().setMinimumWidth(max(self.width(), 340))
+        super().showPopup()
 
     def wheelEvent(self, event):
         super().wheelEvent(event)
