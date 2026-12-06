@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from .engine import InputPlan, Scheduler
-from .models import AppConfig, CycleStep, KeyBinding, Modifier, Slot
+from .models import WHEEL_KEYS, AppConfig, CycleStep, KeyBinding, Modifier, Slot
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,7 +326,7 @@ class Controller:
                     self.set_options(active_set=step.set_index, selected_slot=step.slot_index)
             if self.config.hold_repeat:
                 slot_binding = self.config.sets[step.set_index][step.slot_index].binding
-                if slot_binding not in self.physical_held:
+                if slot_binding.vk not in WHEEL_KEYS and slot_binding not in self.physical_held:
                     self.physical_held.add(slot_binding)
                     self._configure()
 
