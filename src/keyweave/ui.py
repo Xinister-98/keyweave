@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from .config import from_dict, to_dict
 from .driver_setup import install_driver
 from .models import AppConfig, CycleStep
@@ -55,8 +56,10 @@ from .ui_widgets import (
     refresh_style,
 )
 from .windows import (
+    WindowInfo,
     configure_window_frame,
     is_auto_start_enabled,
+    is_process_elevated,
     relaunch_as_admin,
     set_auto_start,
 )
@@ -465,7 +468,7 @@ class MiniWindow(QWidget):
             text = slot.binding.label
             btn.setText(btn.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 42))
             btn.setToolTip(text)
-            btn.setProperty("compact", len(text) >= 4)
+            btn.setProperty("compact", len(text) >= 4 or (not text.isascii() and len(text) >= 3))
             btn.setProperty("selected", selected and not sending and slot.enabled)
             btn.setProperty("sending", sending)
             btn.setProperty("inactive", not slot.enabled)
@@ -513,9 +516,10 @@ class MiniWindow(QWidget):
 class Application(QWidget):
     """无边框纯白一体式主窗口（480×590，两页等高无滚动条），定时读取快照更新控件。"""
 
-    def __init__(self, runtime, config: AppConfig, parent=None):
+    def __init__(self, runtime, config: AppConfig, parent=None, *, release_instance=None):
         super().__init__(parent)
         self.runtime, self.config = runtime, config
+        self._release_instance = release_instance
         self.snapshot = None
         self.rendered_backend = self.rendered_backend_note = ""
         self.rendered_capture = False
@@ -535,6 +539,12 @@ class Application(QWidget):
         self._last_nonzero_volume = config.volume if config.volume > 0 else 25
         self._force_quit = False
         self._tray_hint_shown = False
+        self._window_items: tuple[WindowInfo, ...] = ()
+        self._manual_refresh_pending = False
+        self._picking_window = False
+        self._rendered_scope_key: tuple[str, str, int] | None = None
+        self._rendered_scope_text = "所有程序"
+        self._rendered_scope_status: tuple[bool, int, bool] | None = None
         self.tray = None
         self.tray_menu = None
         self._tray_dot = None
@@ -546,7 +556,7 @@ class Application(QWidget):
         self.setObjectName("window")
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setStyleSheet(STYLE)
-        self.setWindowTitle("键序 · KeyWeave")
+        self.setWindowTitle(f"键序 · KeyWeave v{__version__}")
         self.setWindowIcon(make_tray_icon(False))
         self.setFixedSize(480, 590)
 
@@ -805,20 +815,47 @@ class Application(QWidget):
 
         layout.addStretch(1)
 
-        # 5. 响应程序单行
-        scope_row = row(layout, 8)
+        # 5. 响应程序单行（状态圆点 + 多开窗口下拉 + 点选锁定 + 刷新）
+        scope_row = row(layout, 6)
+        self.scope_dot = DotIndicator(7, "#94a3b8", self)
+        scope_row.addWidget(self.scope_dot, 0, Qt.AlignmentFlag.AlignVCenter)
         scope_lbl = label("响应程序", subtle=True)
         scope_lbl.setStyleSheet("font-weight: 600; color: #334155;")
         scope_row.addWidget(scope_lbl)
         scope_row.addStretch(1)
         self.scope_box = ComboBox()
         self.scope_box.setEditable(True)
-        self.scope_box.addItem("所有程序")
-        self.scope_box.setFixedSize(228, 30)
-        self.scope_box.activated.connect(self._apply_scope)
-        self.scope_box.lineEdit().editingFinished.connect(self._apply_scope)
+        self.scope_box.addItem("所有程序（全局生效）", ("all", 0, "", ""))
+        self.scope_box.setFixedSize(232, 30)
+        self.scope_box.popupAboutToShow.connect(lambda: self._refresh_windows(manual=False))
+        self.scope_box.activated.connect(self._on_scope_selected)
+        self.scope_box.lineEdit().editingFinished.connect(self._on_scope_text_edited)
         scope_row.addWidget(self.scope_box)
-        scope_row.addWidget(button("刷新", self._refresh_windows, "link"))
+
+        self.pick_window_btn = button(
+            "点选",
+            self._toggle_pick_window,
+            "act-icon",
+            icon=make_icon("crosshair", "#475569", 13),
+        )
+        self.pick_window_btn.setFixedHeight(30)
+        self.pick_window_btn.setMinimumWidth(56)
+        self.pick_window_btn.setIconSize(QSize(13, 13))
+        self.pick_window_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.pick_window_btn.setToolTip("点击后切到目标游戏/多开窗口点一下左键即可精准锁定")
+        scope_row.addWidget(self.pick_window_btn)
+
+        self.refresh_scope_btn = button(
+            "",
+            lambda: self._refresh_windows(manual=True),
+            "act-icon",
+            icon=make_icon("refresh", "#64748b", 13),
+        )
+        self.refresh_scope_btn.setFixedSize(30, 30)
+        self.refresh_scope_btn.setIconSize(QSize(13, 13))
+        self.refresh_scope_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.refresh_scope_btn.setToolTip("刷新当前打开的窗口列表")
+        scope_row.addWidget(self.refresh_scope_btn)
 
     def _build_advanced(self, page: QWidget):
         """高级设置页：Apple HIG 极简排版，零重复控件、无滚动条。"""
@@ -869,7 +906,7 @@ class Application(QWidget):
         a_row.addWidget(auto_lbl)
         a_row.addStretch(1)
         self.autostart_switch = ToggleSwitch(self)
-        self.autostart_switch.setToolTip("登录 Windows 时自动运行键序（无需管理员权限）")
+        self.autostart_switch.setToolTip("登录 Windows 时以管理员权限静默自动运行键序（免 UAC 弹窗）")
         self.autostart_switch.setChecked(is_auto_start_enabled())
         self.autostart_switch.clicked.connect(self._toggle_autostart)
         a_row.addWidget(self.autostart_switch)
@@ -1070,14 +1107,156 @@ class Application(QWidget):
     def _toggle_option(self, name, enabled):
         self._command("set_options", **{name: enabled})
 
-    def _apply_scope(self, *_):
-        target = self.scope_box.currentText().strip()
-        target = "" if target == "所有程序" else target
-        if target != self.config.scope_name:
-            self._command("set_options", scope_name=target)
+    @staticmethod
+    def _short_title(title: str, limit: int = 18) -> str:
+        text = title.strip()
+        return text if len(text) <= limit else text[: limit - 1] + "…"
 
-    def _refresh_windows(self):
+    def _format_scope_display(self, scope_name: str, scope_title: str, scope_hwnd: int) -> str:
+        if not scope_name and not scope_hwnd:
+            return "所有程序"
+        if scope_title:
+            return f"{self._short_title(scope_title, 16)} · {scope_name}"
+        return scope_name
+
+    def _populate_scope_box(self, windows) -> None:
+        normalized: list[WindowInfo] = []
+        for item in windows:
+            if isinstance(item, WindowInfo):
+                normalized.append(item)
+            elif isinstance(item, str) and item:
+                normalized.append(WindowInfo(0, 0, item, ""))
+        self._window_items = tuple(normalized)
+
+        grouped: dict[str, list[WindowInfo]] = {}
+        for info in normalized:
+            grouped.setdefault(info.process_name.casefold(), []).append(info)
+
+        current_text = self.scope_box.currentText()
+        editing = self.scope_box.lineEdit().hasFocus()
+        with QSignalBlocker(self.scope_box):
+            self.scope_box.clear()
+            self.scope_box.addItem("所有程序（全局生效）", ("all", 0, "", ""))
+            self.scope_box.setItemData(
+                0, "不限制前台窗口，对所有程序生效", Qt.ItemDataRole.ToolTipRole
+            )
+            for group in grouped.values():
+                proc = group[0].process_name
+                if len(group) >= 2:
+                    idx = self.scope_box.count()
+                    self.scope_box.addItem(
+                        f"全部 {proc}（{len(group)} 个窗口）",
+                        ("process", 0, proc, ""),
+                    )
+                    self.scope_box.setItemData(
+                        idx,
+                        f"匹配所有 {proc} 窗口（多开共用）",
+                        Qt.ItemDataRole.ToolTipRole,
+                    )
+                    title_counts: dict[str, int] = {}
+                    for w in group:
+                        title_counts[w.title] = title_counts.get(w.title, 0) + 1
+                    for order, w in enumerate(group, 1):
+                        short = self._short_title(w.title, 22)
+                        suffix = f" (PID {w.pid})" if title_counts[w.title] > 1 else ""
+                        label_text = f"{short} #{order}{suffix} · {w.process_name}"
+                        row_idx = self.scope_box.count()
+                        self.scope_box.addItem(
+                            label_text,
+                            ("window", w.hwnd, w.process_name, w.title),
+                        )
+                        self.scope_box.setItemData(
+                            row_idx,
+                            f"{w.title}\n进程：{w.process_name} · PID {w.pid}",
+                            Qt.ItemDataRole.ToolTipRole,
+                        )
+                else:
+                    w = group[0]
+                    if w.title:
+                        label_text = f"{self._short_title(w.title, 24)} · {w.process_name}"
+                        tip = f"{w.title}\n进程：{w.process_name} · PID {w.pid}"
+                    else:
+                        label_text = w.process_name
+                        tip = w.process_name
+                    row_idx = self.scope_box.count()
+                    self.scope_box.addItem(
+                        label_text,
+                        ("window", w.hwnd, w.process_name, w.title),
+                    )
+                    self.scope_box.setItemData(row_idx, tip, Qt.ItemDataRole.ToolTipRole)
+            self.scope_box.setCurrentText(current_text if editing else self._rendered_scope_text)
+
+    def _commit_scope(
+        self,
+        scope_name: str,
+        scope_title: str = "",
+        scope_hwnd: int = 0,
+        *,
+        announce: bool = True,
+    ) -> None:
+        display = self._format_scope_display(scope_name, scope_title, scope_hwnd)
+        self._rendered_scope_key = (scope_name, scope_title, scope_hwnd)
+        self._rendered_scope_text = display
+        with QSignalBlocker(self.scope_box):
+            self.scope_box.setCurrentText(display)
+        self._command("set_scope", scope_name, scope_title, scope_hwnd)
+        if announce:
+            if not scope_name:
+                self._show_notice("已切换为：所有程序（全局生效）", "info")
+            elif scope_hwnd:
+                self._show_notice(f"已锁定窗口：{display}", "success")
+            else:
+                self._show_notice(f"已绑定响应程序：{display}", "success")
+
+    def _on_scope_selected(self, index: int):
+        data = self.scope_box.itemData(index)
+        if isinstance(data, tuple) and len(data) == 4:
+            _kind, hwnd, proc, title = data
+            self._commit_scope(proc, title, int(hwnd), announce=True)
+            return
+        self._on_scope_text_edited()
+
+    def _on_scope_text_edited(self):
+        raw = self.scope_box.currentText().strip()
+        if raw == self._rendered_scope_text:
+            return
+        if not raw or raw in ("所有程序", "所有程序（全局生效）"):
+            self._commit_scope("", "", 0, announce=True)
+            return
+        for idx in range(self.scope_box.count()):
+            if self.scope_box.itemText(idx) == raw:
+                self._on_scope_selected(idx)
+                return
+        self._commit_scope(raw, "", 0, announce=True)
+
+    def _refresh_windows(self, manual: bool = False):
+        self._manual_refresh_pending = bool(manual)
         self._command("list_windows")
+
+    def _set_pick_state(self, picking: bool) -> None:
+        self._picking_window = picking
+        if picking:
+            self.scope_dot.set_color("#2563eb")
+            self.pick_window_btn.setText("取消")
+            self.pick_window_btn.setIcon(make_icon("crosshair", "#2563eb", 13))
+            self.pick_window_btn.setStyleSheet(
+                "color: #2563eb; background: #eff6ff; border-color: #93c5fd;"
+            )
+            self._show_notice("请切到目标窗口点击左键锁定 · Esc 取消", "info", persist=True)
+        else:
+            self.pick_window_btn.setText("点选")
+            self.pick_window_btn.setIcon(make_icon("crosshair", "#475569", 13))
+            self.pick_window_btn.setStyleSheet("")
+
+    def _toggle_pick_window(self):
+        if self._picking_window:
+            self._set_pick_state(False)
+            self._hide_notice()
+            self._command("cancel_pick_window")
+        else:
+            self._set_pick_state(True)
+            if not self._command("pick_window"):
+                self._set_pick_state(False)
 
     def _apply_backend(self, *_):
         self._command(
@@ -1129,7 +1308,7 @@ class Application(QWidget):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(make_tray_icon(False), self)
-        tray.setToolTip("键序 · 就绪")
+        tray.setToolTip(f"键序 v{__version__} · 就绪")
         tray.activated.connect(self._on_tray_activated)
 
         menu = create_menu(self)
@@ -1333,7 +1512,7 @@ class Application(QWidget):
             self.pending_capture = None
             self.capture_target = None
             return
-        self._show_notice("请按下要绑定的按键（支持组合键/鼠标侧键 · Esc 取消）", "info", persist=True)
+        self._show_notice("请按下要绑定的按键（支持组合键/侧键/滚轮 · Esc 取消）", "info", persist=True)
         self._refresh_capture_state()
 
     def _cancel_capture(self):
@@ -1467,9 +1646,16 @@ class Application(QWidget):
         if initial or self.force_refresh or previous.keyboard_device != self.config.keyboard_device:
             self.device_button.setText(f"设备 {self.config.keyboard_device}")
 
-        if initial or self.force_refresh or previous.scope_name != self.config.scope_name:
-            with QSignalBlocker(self.scope_box):
-                self.scope_box.setCurrentText(self.config.scope_name or "所有程序")
+        scope_hwnd = int(getattr(self.runtime, "scope_hwnd", 0))
+        scope_key = (self.config.scope_name, self.config.scope_title, scope_hwnd)
+        if initial or self.force_refresh or self._rendered_scope_key != scope_key:
+            self._rendered_scope_key = scope_key
+            self._rendered_scope_text = self._format_scope_display(
+                self.config.scope_name, self.config.scope_title, scope_hwnd
+            )
+            if not self.scope_box.lineEdit().hasFocus() and not self.scope_box.view().isVisible():
+                with QSignalBlocker(self.scope_box):
+                    self.scope_box.setCurrentText(self._rendered_scope_text)
 
         if initial or self.force_refresh or previous.backend != self.config.backend:
             with QSignalBlocker(self.backend_box):
@@ -1621,7 +1807,7 @@ class Application(QWidget):
         if self.tray is not None:
             tray_active = snapshot.running or snapshot.armed
             self.tray.setIcon(make_tray_icon(tray_active))
-            self.tray.setToolTip(f"键序 · {pill_text}")
+            self.tray.setToolTip(f"键序 v{__version__} · {pill_text}")
             if self._tray_dot is not None:
                 dot_color = (
                     "#f59e0b"
@@ -1642,9 +1828,28 @@ class Application(QWidget):
                 self._tray_stop_act.setEnabled(self.stop_button.isEnabled())
 
         scope = self.config.scope_name
-        self.scope_box.setToolTip(
-            f"仅在 {scope} 前台时响应，切出自动暂停" if scope else "所有程序（全局生效，对任意前台窗口有效）"
-        )
+        scope_hwnd = int(getattr(self.runtime, "scope_hwnd", 0))
+        scope_alive = bool(getattr(self.runtime, "scope_target_alive", True))
+        if self._picking_window:
+            self.scope_dot.set_color("#2563eb")
+            scope_tip = "正在等待点选目标窗口…"
+        elif not scope:
+            self.scope_dot.set_color("#94a3b8")
+            scope_tip = "所有程序（全局生效，对任意前台窗口有效）"
+        elif not scope_alive:
+            self.scope_dot.set_color("#e11d48")
+            scope_tip = f"已绑定的窗口（{self._rendered_scope_text}）未运行或已关闭，请重新选择或点选"
+        elif snapshot.scope_allowed:
+            self.scope_dot.set_color("#10b981")
+            lock_mode = "精准单窗口锁定" if scope_hwnd else "进程匹配"
+            scope_tip = f"{lock_mode}：{self._rendered_scope_text}（当前位于前台，连发已就绪）"
+        else:
+            self.scope_dot.set_color("#f59e0b")
+            lock_mode = "精准单窗口锁定" if scope_hwnd else "进程匹配"
+            scope_tip = f"{lock_mode}：{self._rendered_scope_text}（当前在后台，切回目标窗口后生效）"
+        self.scope_dot.setToolTip(scope_tip)
+        self.scope_box.setToolTip(scope_tip)
+        self._rendered_scope_status = (scope_alive, scope_hwnd, self._picking_window)
 
         self._render_keys(snapshot, unavailable)
         if self.mini is not None:
@@ -1676,6 +1881,12 @@ class Application(QWidget):
         return (
             self.rendered_capture != (self.pending_capture is not None)
             or self.rendered_capture_target != self.capture_target
+            or self._rendered_scope_status
+            != (
+                bool(getattr(self.runtime, "scope_target_alive", True)),
+                int(getattr(self.runtime, "scope_hwnd", 0)),
+                self._picking_window,
+            )
             or backend != self.rendered_backend
             or note != self.rendered_backend_note
             or any(
@@ -1752,11 +1963,29 @@ class Application(QWidget):
                 self._hide_notice()
                 self._refresh_capture_state()
             elif kind == "windows":
-                text = self.scope_box.currentText()
-                with QSignalBlocker(self.scope_box):
-                    self.scope_box.clear()
-                    self.scope_box.addItems(("所有程序", *value))
-                    self.scope_box.setCurrentText(text)
+                manual = self._manual_refresh_pending
+                self._manual_refresh_pending = False
+                self._populate_scope_box(value)
+                if manual:
+                    self._show_notice(f"已刷新，检测到 {len(self._window_items)} 个窗口", "info")
+            elif kind == "window_picked":
+                self._set_pick_state(False)
+                if isinstance(value, WindowInfo):
+                    display = self._format_scope_display(
+                        value.process_name, value.title, value.hwnd
+                    )
+                    self._rendered_scope_key = (value.process_name, value.title, value.hwnd)
+                    self._rendered_scope_text = display
+                    with QSignalBlocker(self.scope_box):
+                        self.scope_box.setCurrentText(display)
+                    self._show_notice(f"已锁定窗口：{display}", "success")
+                self.force_refresh = True
+            elif kind == "pick_cancelled":
+                self._set_pick_state(False)
+                if value:
+                    self._show_notice(value, "info")
+                else:
+                    self._hide_notice()
             elif kind == "admin_required":
                 self.admin_button.show()
                 self._show_notice(value, "warning", persist=True)
@@ -1775,8 +2004,17 @@ class Application(QWidget):
                 )
 
     def _install_driver(self):
-        """启动独立安装线程；进度和结果入队，工作线程不直接修改 Qt 控件。"""
+        """启动独立安装线程；未提权时先引导以管理员身份重启并自动续接安装。"""
         if self.driver_installing:
+            return
+        if not is_process_elevated():
+            if SheetDialog.confirm(
+                self,
+                "需要管理员权限",
+                "安装 Interception 驱动需要管理员权限。\n是否立即以管理员身份重启键序并自动安装驱动？",
+                confirm_text="管理员重启并安装",
+            ):
+                self._relaunch_admin(extra_args=("--install-driver",))
             return
         self._command("stop")
         self.driver_installing = True
@@ -1794,8 +2032,13 @@ class Application(QWidget):
 
         threading.Thread(target=worker, name="driver-setup", daemon=True).start()
 
+    def start_driver_install_if_elevated(self):
+        """管理员重启携带 --install-driver 启动后自动接续驱动安装；未提权时忽略，避免循环重启。"""
+        if is_process_elevated() and not self.driver_installing:
+            self._install_driver()
+
     def _read_driver_events(self):
-        """在 GUI 线程显示安装进度，收到完成或失败事件后恢复安装入口。"""
+        """在 GUI 线程显示安装进度，收到完成或失败事件后给出清晰弹窗并恢复入口。"""
         while True:
             try:
                 kind, text = self.driver_events.get_nowait()
@@ -1804,11 +2047,18 @@ class Application(QWidget):
             if kind == "progress":
                 self.driver_progress.setText(text)
                 self.driver_progress.show()
+            elif kind == "done":
+                self.driver_installing = False
+                self.driver_progress.hide()
+                self.driver_button.setVisible("Interception" not in self.rendered_backend)
+                self._show_notice("驱动安装完成，请重启电脑生效", "success", persist=True)
+                SheetDialog.alert(self, "驱动安装完成", text)
             else:
                 self.driver_installing = False
                 self.driver_progress.hide()
                 self.driver_button.setVisible("Interception" not in self.rendered_backend)
-                self._show_notice(text, "success" if kind == "done" else "error", persist=True)
+                self._show_notice("驱动安装未完成，请查看提示", "error")
+                SheetDialog.alert(self, "驱动安装失败", text)
 
     def open_cycle(self):
         if self.cycle_dialog is None:
@@ -1868,31 +2118,32 @@ class Application(QWidget):
             self.cycle_dialog.reject()
         self._command("reset")
 
-    def _relaunch_admin(self):
-        """释放单实例互斥锁并以管理员身份重启；UAC 取消时给出提示。"""
+    def _relaunch_admin(self, _checked: bool = False, *, extra_args: tuple[str, ...] = ()):
+        """先触发 UAC 提权，确认放行后再关闭运行线程、释放单实例互斥锁并退出当前进程。"""
         if self.driver_installing:
+            return
+        if not relaunch_as_admin(("--relaunch", *extra_args)):
+            self._show_notice("已取消管理员授权，程序将继续以普通权限运行", "warning")
             return
         try:
             if self.runtime.is_alive():
                 self.runtime.close()
         except RuntimeError as error:
             self._show_notice(str(error), "error")
-            return
-        if relaunch_as_admin():
-            self._force_quit = True
-            self.closed = True
-            self.timer.stop()
-            self.toast_timer.stop()
-            self.volume_timer.stop()
-            if self.tray is not None:
-                self.tray.hide()
-            if self.mini is not None:
-                self.mini.close()
-            if self.cycle_dialog is not None:
-                self.cycle_dialog.reject()
-            QApplication.quit()
-        else:
-            self._show_notice("已取消管理员授权，请重新启动程序", "warning", persist=True)
+        if self._release_instance is not None:
+            self._release_instance()
+        self._force_quit = True
+        self.closed = True
+        self.timer.stop()
+        self.toast_timer.stop()
+        self.volume_timer.stop()
+        if self.tray is not None:
+            self.tray.hide()
+        if self.mini is not None:
+            self.mini.close()
+        if self.cycle_dialog is not None:
+            self.cycle_dialog.reject()
+        QApplication.quit()
 
     def closeEvent(self, event):
         """默认关闭主窗时最小化到托盘；彻底退出时清理线程、托盘与附属窗口。"""
