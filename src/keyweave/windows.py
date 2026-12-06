@@ -4,7 +4,10 @@ import ctypes as ct
 import os
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from xml.sax.saxutils import escape as xml_escape
 
 UINT = ct.c_uint32
 WORD = ct.c_uint16
@@ -98,6 +101,16 @@ def declare(library, name: str, arguments: list, result) -> None:
     function.restype = result
 
 
+@dataclass(frozen=True, slots=True)
+class WindowInfo:
+    """可见顶层窗口元数据，用于区分同进程多开窗口并按句柄精准绑定。"""
+
+    hwnd: int
+    pid: int
+    process_name: str
+    title: str
+
+
 class WinAPI:
     """加载 Windows 系统库并声明调用签名；实例持有单实例互斥量句柄。"""
 
@@ -114,7 +127,11 @@ class WinAPI:
         declare(user, "GetWindowThreadProcessId", [HANDLE, ct.POINTER(UINT)], UINT)
         declare(user, "GetAsyncKeyState", [ct.c_int], ct.c_int16)
         declare(user, "IsWindowVisible", [HANDLE], ct.c_int32)
+        declare(user, "IsWindow", [HANDLE], ct.c_int32)
         declare(user, "GetWindowTextW", [HANDLE, ct.c_wchar_p, ct.c_int], ct.c_int)
+        declare(user, "GetCursorPos", [ct.POINTER(Point)], ct.c_int32)
+        declare(user, "WindowFromPoint", [Point], HANDLE)
+        declare(user, "GetAncestor", [HANDLE, UINT], HANDLE)
         declare(user, "EnumWindows", [ENUMPROC, ct.c_ssize_t], ct.c_int32)
         declare(user, "SetWindowsHookExW", [ct.c_int, HOOKPROC, HANDLE, UINT], HANDLE)
         declare(user, "CallNextHookEx", [HANDLE, ct.c_int, ULONG_PTR, ct.c_ssize_t], LRESULT)
@@ -178,11 +195,15 @@ class WinAPI:
         return False
 
     def acquire_instance(self) -> None:
-        """申请当前会话的命名互斥量；已有实例时关闭新句柄并报错。"""
+        """申请当前会话的命名互斥量；已有实例（含管理员实例）时关闭新句柄并报错。"""
+        ct.set_last_error(0)
         handle = self.kernel32.CreateMutexW(None, False, "Local\\KeyWeave")
+        error = ct.get_last_error()
         if not handle:
-            raise ct.WinError(ct.get_last_error())
-        if ct.get_last_error() == 183:
+            if error == 5:
+                raise RuntimeError("键序已在运行，请先关闭现有窗口")
+            raise ct.WinError(error)
+        if error == 183:
             self.kernel32.CloseHandle(handle)
             raise RuntimeError("键序已在运行，请先关闭现有窗口")
         self.instance_handle = handle
@@ -209,21 +230,56 @@ class WinAPI:
         finally:
             self.kernel32.CloseHandle(handle)
 
+    def window_info(self, window) -> WindowInfo | None:
+        """查询窗口的句柄、PID、进程文件名与标题；无效或不可访问时返回 None。"""
+        if not window:
+            return None
+        process_id = UINT()
+        self.user32.GetWindowThreadProcessId(window, ct.byref(process_id))
+        pid = int(process_id.value)
+        if not pid:
+            return None
+        name = self.process_name(window)
+        if not name:
+            return None
+        title = ct.create_unicode_buffer(512)
+        self.user32.GetWindowTextW(window, title, len(title))
+        return WindowInfo(int(window), pid, name, title.value.strip())
+
     def foreground_name(self) -> str:
         return self.process_name(self.user32.GetForegroundWindow())
 
-    def window_names(self) -> list[str]:
-        """收集有标题的可见窗口所属进程，返回去重并排序后的文件名。"""
-        names = set()
+    def foreground_window(self) -> WindowInfo | None:
+        return self.window_info(self.user32.GetForegroundWindow())
+
+    def window_at_cursor(self) -> WindowInfo | None:
+        """返回鼠标当前所在顶层窗口的元数据。"""
+        point = Point()
+        if not self.user32.GetCursorPos(ct.byref(point)):
+            return None
+        raw = self.user32.WindowFromPoint(point)
+        if not raw:
+            return None
+        root = self.user32.GetAncestor(raw, 2) or raw  # GA_ROOT = 2
+        return self.window_info(root)
+
+    def is_window_alive(self, hwnd: int) -> bool:
+        return bool(hwnd and self.user32.IsWindow(hwnd))
+
+    def list_windows(self) -> list[WindowInfo]:
+        """枚举有标题的可见顶层窗口（排除键序自身与系统桌面壳），支持区分多开。"""
+        windows: list[WindowInfo] = []
+        self_pid = os.getpid()
 
         @ENUMPROC
         def visit(window, _):
             if self.user32.IsWindowVisible(window):
-                title = ct.create_unicode_buffer(512)
-                self.user32.GetWindowTextW(window, title, len(title))
-                name = self.process_name(window) if title.value else ""
-                if name:
-                    names.add(name)
+                info = self.window_info(window)
+                if info and info.title and info.pid != self_pid:
+                    if info.title not in ("Program Manager", "Windows Input Experience") and (
+                        info.process_name.casefold() != "textinputhost.exe"
+                    ):
+                        windows.append(info)
             return 1
 
         ct.set_last_error(0)
@@ -231,7 +287,12 @@ class WinAPI:
             error = ct.get_last_error()
             if error:
                 raise ct.WinError(error)
-        return sorted(names, key=str.casefold)
+        windows.sort(key=lambda w: (w.process_name.casefold(), w.title.casefold(), w.pid, w.hwnd))
+        return windows
+
+    def window_names(self) -> list[str]:
+        """收集有标题的可见窗口所属进程，返回去重并排序后的文件名。"""
+        return sorted({w.process_name for w in self.list_windows()}, key=str.casefold)
 
 
 def scope_matches(target: str, foreground: str) -> bool:
@@ -241,6 +302,26 @@ def scope_matches(target: str, foreground: str) -> bool:
     target = PureWindowsPath(target).name.casefold()
     foreground = PureWindowsPath(foreground).name.casefold()
     return target == foreground
+
+
+def window_scope_matches(
+    scope_name: str,
+    scope_title: str,
+    scope_hwnd: int,
+    foreground: WindowInfo | None,
+) -> bool:
+    """优先按精准窗口句柄匹配；无句柄时按进程名（及可选标题）匹配；均为空则全局生效。"""
+    if not scope_name and not scope_hwnd:
+        return True
+    if foreground is None:
+        return False
+    if scope_hwnd:
+        return foreground.hwnd == scope_hwnd
+    if not scope_matches(scope_name, foreground.process_name):
+        return False
+    if scope_title:
+        return foreground.title.casefold() == scope_title.casefold()
+    return True
 
 
 def configure_window_frame(window_id: int) -> None:
@@ -272,11 +353,20 @@ def configure_window_frame(window_id: int) -> None:
         pass
 
 
-def relaunch_as_admin() -> bool:
-    """触发 UAC 提权以管理员身份重新启动当前程序。"""
+def is_process_elevated() -> bool:
+    """检查当前进程是否以管理员权限运行。"""
     if os.name != "nt":
         return False
-    args = sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv
+    return bool(ct.WinDLL("shell32").IsUserAnAdmin())
+
+
+def relaunch_as_admin(extra_args: tuple[str, ...] = ()) -> bool:
+    """触发 UAC 提权以管理员身份重新启动当前程序，可附带一次性启动参数。"""
+    if os.name != "nt":
+        return False
+    base = sys.argv[1:] if getattr(sys, "frozen", False) else list(sys.argv)
+    cleaned = [arg for arg in base if arg not in ("--install-driver", "--relaunch")]
+    args = [*cleaned, *extra_args]
     params = subprocess.list2cmdline(args)
     result = ct.WinDLL("shell32").ShellExecuteW(
         None, "runas", sys.executable, params, os.getcwd(), 1
@@ -286,6 +376,7 @@ def relaunch_as_admin() -> bool:
 
 _STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _STARTUP_REG_NAME = "KeyWeave"
+_STARTUP_TASK_NAME = "KeyWeave"
 
 
 def _startup_command() -> str:
@@ -301,10 +392,85 @@ def _startup_command() -> str:
     return f'"{runner}" -m keyweave'
 
 
-def is_auto_start_enabled() -> bool:
-    """读取当前用户的 Windows 开机启动注册表状态。"""
-    if os.name != "nt":
+def _schtasks_exe() -> str:
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/schtasks.exe")
+
+
+def _startup_exec() -> tuple[str, str, str]:
+    """返回开机启动计划任务所需的可执行文件、参数和工作目录。"""
+    exe = Path(sys.executable).resolve()
+    if getattr(sys, "frozen", False):
+        return str(exe), "", str(exe.parent)
+    pythonw = exe.with_name("pythonw.exe")
+    runner = pythonw if pythonw.exists() else exe
+    run_py = Path(__file__).resolve().parents[2] / "run.py"
+    if run_py.exists():
+        return str(runner), f'"{run_py}"', str(run_py.parent)
+    return str(runner), "-m keyweave", str(exe.parent)
+
+
+def _task_xml() -> str:
+    """生成支持最高权限静默登录启动的 Windows 任务计划 XML。"""
+    user = os.environ.get("USERNAME", "")
+    domain = os.environ.get("USERDOMAIN", "")
+    principal_user = f"{domain}\\{user}" if domain and user else user
+    user_elem = f"      <UserId>{xml_escape(principal_user)}</UserId>\n" if principal_user else ""
+    command, arguments, working_dir = _startup_exec()
+    args_elem = (
+        f"      <Arguments>{xml_escape(arguments)}</Arguments>\n" if arguments else ""
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        f"{user_elem}"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        f"{user_elem}"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>HighestAvailable</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>false</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "    <Enabled>true</Enabled>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        f"      <Command>{xml_escape(command)}</Command>\n"
+        f"{args_elem}"
+        f"      <WorkingDirectory>{xml_escape(working_dir)}</WorkingDirectory>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
+def _run_schtasks(args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [_schtasks_exe(), *args],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _has_startup_task() -> bool:
+    try:
+        return _run_schtasks(["/Query", "/TN", _STARTUP_TASK_NAME]).returncode == 0
+    except OSError:
         return False
+
+
+def _has_registry_startup() -> bool:
     import winreg
 
     try:
@@ -315,17 +481,65 @@ def is_auto_start_enabled() -> bool:
         return False
 
 
+def _delete_registry_startup() -> None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.DeleteValue(key, _STARTUP_REG_NAME)
+    except OSError:
+        pass
+
+
+def is_auto_start_enabled() -> bool:
+    """读取开机自动启动状态（优先检测高权限计划任务，源码模式兼容旧注册表项）。"""
+    if os.name != "nt":
+        return False
+    return _has_startup_task() or (
+        not getattr(sys, "frozen", False) and _has_registry_startup()
+    )
+
+
 def set_auto_start(enabled: bool) -> None:
-    """写入或移除当前用户的 Windows 开机启动注册表项（无需管理员权限）。"""
+    """配置开机自动启动：管理员权限下使用免 UAC 最高权限计划任务，并清理旧注册表项。"""
     if os.name != "nt":
         raise OSError("开机启动仅支持 Windows")
     import winreg
 
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-        if enabled:
-            winreg.SetValueEx(key, _STARTUP_REG_NAME, 0, winreg.REG_SZ, _startup_command())
-        else:
+    if enabled:
+        if is_process_elevated():
+            tmp_path = None
             try:
-                winreg.DeleteValue(key, _STARTUP_REG_NAME)
-            except FileNotFoundError:
-                pass
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", suffix=".xml", delete=False
+                ) as tmp:
+                    tmp.write(_task_xml().encode("utf-16"))
+                    tmp_path = tmp.name
+                result = _run_schtasks(
+                    ["/Create", "/TN", _STARTUP_TASK_NAME, "/XML", tmp_path, "/F"]
+                )
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            if result.returncode != 0:
+                raise OSError("创建开机启动计划任务失败，请以管理员身份重试。")
+            _delete_registry_startup()
+            return
+        if getattr(sys, "frozen", False):
+            raise PermissionError("设置开机自动启动需要管理员权限，请以管理员身份运行键序后重试。")
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, _STARTUP_REG_NAME, 0, winreg.REG_SZ, _startup_command())
+        return
+
+    _delete_registry_startup()
+    if _has_startup_task():
+        result = _run_schtasks(["/Delete", "/TN", _STARTUP_TASK_NAME, "/F"])
+        if result.returncode != 0:
+            raise OSError("移除开机启动计划任务失败，请以管理员身份重试。")
