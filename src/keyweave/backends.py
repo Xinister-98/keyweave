@@ -4,7 +4,7 @@ import ctypes as ct
 import re
 from pathlib import Path
 
-from .models import MOUSE_KEYS
+from .models import MOUSE_KEYS, WHEEL_KEYS, WHEEL_UP_VK
 from .windows import INPUT_MARKER, Input, KeyboardInput, MouseInput, WinAPI, declare
 
 VID_PID_RE = re.compile(r"VID_[0-9A-F]+&PID_[0-9A-F]+", re.IGNORECASE)
@@ -44,6 +44,16 @@ class SendInputBackend:
         self._send(vk, True)
 
     def _send(self, vk: int, up: bool) -> None:
+        if vk in WHEEL_KEYS:
+            if up:
+                return
+            event = Input()
+            event.type = 0
+            delta = 120 if vk == WHEEL_UP_VK else ct.c_uint32(-120).value
+            event.data.mouse = MouseInput(0, 0, delta, 0x0800, 0, INPUT_MARKER)
+            if self.api.user32.SendInput(1, ct.byref(event), ct.sizeof(event)) != 1:
+                raise OSError("SendInput 未成功发送，可能受权限或目标程序限制")
+            return
         event = Input()
         if vk in MOUSE_KEYS:
             event.type = 0
@@ -144,7 +154,16 @@ class InterceptionBackend:
     def _send(self, vk: int, up: bool) -> None:
         if not self.context:
             raise OSError("驱动上下文已关闭")
-        if vk in MOUSE_KEYS:
+        if vk in WHEEL_KEYS:
+            if up:
+                return
+            if not self.mouse:
+                raise OSError("Interception 没有可用鼠标设备")
+            stroke = InterceptionMouseStroke(
+                0x0400, 0, 120 if vk == WHEEL_UP_VK else -120, 0, 0, INPUT_MARKER
+            )
+            device = self.mouse
+        elif vk in MOUSE_KEYS:
             if not self.mouse:
                 raise OSError("Interception 没有可用鼠标设备")
             down_state, up_state = {
